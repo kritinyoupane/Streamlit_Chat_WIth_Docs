@@ -4,15 +4,15 @@ from typing import List
 
 import streamlit as st
 
-from langchain.document_loaders import (
+from langchain_community.document_loaders import (
     UnstructuredExcelLoader,
     UnstructuredWordDocumentLoader,
     PyPDFLoader,
 )
-from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings 
-from langchain.vectorstores import FAISS
-from langchain.schema import Document
+from langchain_community.vectorstores import FAISS
+from langchain_core.documents import Document
 from langchain.chains import RetrievalQA
 
 st.set_page_config(page_title="RAG Chatbot over Your Documents", layout="wide")
@@ -110,7 +110,7 @@ def build_vectorstore(docs: List[Document]) -> FAISS:
 def get_qa_chain(vectorstore: FAISS) -> RetrievalQA:
     """Create a QA chain that uses the vectorstore for retrieval and a ChatOpenAI model for QA."""
     retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
-    llm = ChatOpenAI(model="gpt-4.1-mini", temperature=0)  # using OpenAI GPT-4.1 mini model
+    llm = ChatOpenAI(model="gpt-4.1-mini", temperature=0)
     qa_chain = RetrievalQA.from_chain_type(
         llm=llm,
         retriever=retriever,
@@ -171,7 +171,7 @@ if prompt:
         with st.chat_message("assistant"):
             with st.spinner("Thinking..."):
                 qa_chain = get_qa_chain(st.session_state.vectorstore)
-                result = qa_chain({"query": prompt})
+                result = qa_chain.invoke({"query": prompt})
                 answer = result["result"]
                 source_docs = result.get("source_documents", [])
                 st.markdown(answer)
