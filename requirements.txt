@@ -1,10 +1,11 @@
-openai==0.27.9
+streamlit
 langchain
 langchain-community
-docx2txt
+langchain-core
+langchain-openai
+langchain-text-splitters
+faiss-cpu
 pypdf
-streamlit
-chromadb==0.3.29 # version because of Sqlite error on Streamlit Community Sharing
-tiktoken
-unstructured[local-inference]
-layoutparser[layoutmodels,tesseract]
+unstructured
+openpyxl
+python-docx
