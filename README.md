@@ -32,7 +32,7 @@ git clone git@github.com:kritinyoupane/Streamlit_Chat_WIth_Docs.git
 cd Streamlit_Chat_WIth_Docs
 python -m venv venv
 source venv/bin/activate
-pip install streamlit langchain langchain-community langchain-openai faiss-cpu pypdf unstructured openpyxl python-docx
+pip install -r requirements.txt
 ```
 
 ### Configuration
