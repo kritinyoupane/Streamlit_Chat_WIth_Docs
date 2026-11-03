@@ -1,203 +1,183 @@
+import os
+import tempfile
+from typing import List
+
 import streamlit as st
-from langchain.embeddings.openai import OpenAIEmbeddings
-from langchain.vectorstores import Chroma
 
-# loading unstructured files of all sorts as LangChain Documents
-def load_document(file):
-    from langchain.document_loaders import UnstructuredFileLoader
-    loader = UnstructuredFileLoader(file)
-    data = loader.load()
-    return data
+from langchain.document_loaders import (
+    UnstructuredExcelLoader,
+    UnstructuredWordDocumentLoader,
+    PyPDFLoader,
+)
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings 
+from langchain.vectorstores import FAISS
+from langchain.schema import Document
+from langchain.chains import RetrievalQA
 
+st.set_page_config(page_title="RAG Chatbot over Your Documents", layout="wide")
 
-# splitting data in chunks
-def chunk_data(data, chunk_size=256, chunk_overlap=20):
-    from langchain.text_splitter import RecursiveCharacterTextSplitter
-    text_splitter = RecursiveCharacterTextSplitter(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
-    chunks = text_splitter.split_documents(data)
-    return chunks
+# Obtain OpenAI API key (from environment or user input)
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+if not OPENAI_API_KEY:
+    OPENAI_API_KEY = st.sidebar.text_input(
+        "OpenAI API Key", type="password", help="Your key is only used in this session."
+    )
+    if OPENAI_API_KEY:
+        os.environ["OPENAI_API_KEY"] = OPENAI_API_KEY
 
-
-# create embeddings using OpenAIEmbeddings() and save them in a Chroma vector store
-def create_embeddings(chunks):
-    embeddings = OpenAIEmbeddings()
-    vector_store = Chroma.from_documents(chunks, embeddings)
-    return vector_store
-
-
-def ask_and_get_answer(vector_store, q, k=3):
-    from langchain.chains import RetrievalQA
-    from langchain.chat_models import ChatOpenAI
-
-    llm = ChatOpenAI(model='gpt-4o-mini', temperature=0)
-    retriever = vector_store.as_retriever(search_type='similarity', search_kwargs={'k': k})
-    chain = RetrievalQA.from_chain_type(llm=llm, chain_type="stuff", retriever=retriever)
-
-    answer = chain.run(q)
-    return answer
+st.title("📄🧠 RAG Chatbot over Your Documents")
 
 
-# calculate embedding cost using tiktoken
-def calculate_embedding_cost(texts):
-    import tiktoken
-    enc = tiktoken.encoding_for_model('text-embedding-3-small')
-    total_tokens = sum([len(enc.encode(page.page_content)) for page in texts])
-    return total_tokens, total_tokens / 1000 * 0.0004
+def load_docs_from_uploaded_files(uploaded_files: list) -> List[Document]:
+    """Load documents from uploaded file objects (PDF/Word/Excel)."""
+    docs: List[Document] = []
+    for uploaded_file in uploaded_files:
+        file_suffix = os.path.splitext(uploaded_file.name)[1].lower()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=file_suffix) as tmp:
+            tmp.write(uploaded_file.read())
+            tmp_path = tmp.name
+        try:
+            if file_suffix == ".pdf":
+                loader = PyPDFLoader(tmp_path)
+            elif file_suffix in [".docx", ".doc"]:
+                loader = UnstructuredWordDocumentLoader(tmp_path)
+            elif file_suffix in [".xlsx", ".xls"]:
+                loader = UnstructuredExcelLoader(tmp_path)
+            else:
+                st.warning(f"Unsupported file type: {uploaded_file.name}")
+                continue
+            file_docs = loader.load()
+            for d in file_docs:
+                d.metadata.setdefault("source", uploaded_file.name)
+            docs.extend(file_docs)
+            st.success(f"Loaded {len(file_docs)} docs from {uploaded_file.name}")
+        except Exception as e:
+            st.error(f"Error loading {uploaded_file.name}: {e}")
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    return docs
+
+def load_docs_from_directory(folder_path: str) -> List[Document]:
+    """Load documents from all files in a given directory using appropriate loaders."""
+    docs: List[Document] = []
+    if not os.path.isdir(folder_path):
+        return docs
+    allowed_exts = [".pdf", ".docx", ".doc", ".xlsx", ".xls"]
+    for filename in os.listdir(folder_path):
+        if filename.startswith("."):  # skip hidden files
+            continue
+        file_path = os.path.join(folder_path, filename)
+        if not os.path.isfile(file_path):
+            continue
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in allowed_exts:
+            st.warning(f"Unsupported file type in data directory: {filename}")
+            continue
+        try:
+            if ext == ".pdf":
+                loader = PyPDFLoader(file_path)
+            elif ext in [".docx", ".doc"]:
+                loader = UnstructuredWordDocumentLoader(file_path)
+            elif ext in [".xlsx", ".xls"]:
+                loader = UnstructuredExcelLoader(file_path)
+            else:
+                continue  # Should not happen due to ext filter
+            file_docs = loader.load()
+            for d in file_docs:
+                d.metadata.setdefault("source", filename)
+            docs.extend(file_docs)
+            st.success(f"Loaded {len(file_docs)} docs from {filename}")
+        except Exception as e:
+            st.error(f"Error loading {filename}: {e}")
+    return docs
+
+def build_vectorstore(docs: List[Document]) -> FAISS:
+    """Split documents into chunks, embed them, and store in a FAISS vector index."""
+    text_splitter = RecursiveCharacterTextSplitter(
+        chunk_size=1000, chunk_overlap=200,
+        separators=["\n\n", "\n", ". ", " ", ""]
+    )
+    chunks = text_splitter.split_documents(docs)
+    st.write(f"🔍 Created **{len(chunks)}** chunks.")
+    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
+    vectorstore = FAISS.from_documents(chunks, embeddings)
+    return vectorstore
+
+def get_qa_chain(vectorstore: FAISS) -> RetrievalQA:
+    """Create a QA chain that uses the vectorstore for retrieval and a ChatOpenAI model for QA."""
+    retriever = vectorstore.as_retriever(search_kwargs={"k": 5})
+    llm = ChatOpenAI(model="gpt-4.1-mini", temperature=0)  # using OpenAI GPT-4.1 mini model
+    qa_chain = RetrievalQA.from_chain_type(
+        llm=llm,
+        retriever=retriever,
+        return_source_documents=True,
+    )
+    return qa_chain
 
 
-def check_openai_api_key_exist():
-    if 'OPENAI_API_KEY' not in os.environ:
-        st.error('Please provide your OpenAI API key in the sidebar.')
-        st.stop()
+st.sidebar.header("Upload & Index Documents")
 
+uploaded_files = st.sidebar.file_uploader(
+    "Upload PDF / Word / Excel files",
+    type=["pdf", "docx", "doc", "xlsx", "xls"],
+    accept_multiple_files=True,
+)
 
-def is_api_key_valid(api_key):
-    import openai
-    openai.api_key = api_key
-    try:
-        openai.Model.list()
-    except openai.error.AuthenticationError as e:
-        return False
+# Initialize or reset vectorstore in session state
+if "vectorstore" not in st.session_state:
+    st.session_state.vectorstore = None
+
+# Button to build or rebuild the vector index
+if st.sidebar.button("Build / Rebuild Index"):
+    if not OPENAI_API_KEY:
+        st.sidebar.error("Please provide an OpenAI API key first.")
     else:
-        return True
+        with st.spinner("Reading and indexing documents..."):
+            docs: List[Document] = []
+            docs.extend(load_docs_from_directory("data"))
+            if uploaded_files:
+                docs.extend(load_docs_from_uploaded_files(uploaded_files))
+            if docs:
+                vs = build_vectorstore(docs)
+                st.session_state.vectorstore = vs
+                st.sidebar.success("Vector index built successfully!")
+            else:
+                st.sidebar.warning("No documents found to index. Please upload files or add documents to the data folder.")
 
 
-def clear_text_input():
-    st.session_state.text_input = ''
+st.header("Chat with Your Documents")
 
+if "messages" not in st.session_state:
+    st.session_state.messages = []
 
-def start_over_with_new_document():
-    st.session_state.text_input = ''
-    # delete the vector store from the session state
-    del st.session_state.vs
-    # display message to user
-    st.info('Please upload new documents to continue after clearing or updating the current ones.')
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
 
-
-if __name__ == "__main__":
-    import os
-    
-    # two images in sidebar next to each other
-    col1, col2 = st.sidebar.columns(2)
-    col1.image('images/OpenAI_logo.png')
-    col2.image('images/langchain-chroma-light.png')
-
-    st.header('LLM Question-Answering Application')
-    with st.sidebar:
-        # text_input for the OpenAI API key
-        api_key = st.text_input('Your OpenAI API Key:', type='password')
-        if api_key:
-            os.environ['OPENAI_API_KEY'] = api_key
-
-        # check if the API key is not valid
-        if api_key and not is_api_key_valid(api_key):
-            st.error('Invalid OpenAI API key. Please provide a valid key.')
-            st.stop()
-
-
-        # file uploader widget
-        uploaded_files = st.file_uploader('Upload any file format with text to analyze:', accept_multiple_files=True)
-
-        # chunk size number widget
-        chunk_size = st.number_input('Chunk size:', min_value=100, max_value=8192, value=512)
-
-        # k number input widget
-        k = st.number_input('k', min_value=1, max_value=20, value=3)
-
-        # initialize add_data
-        add_data = False
-
-        # add data button widget
-        if is_api_key_valid(api_key):
-            add_data = st.button('Add Data', key='add_data')
-        else:
-            st.info('No OpenAI API key. Please provide a valid key.')
-
-        if uploaded_files and add_data: # if the user uploaded files and clicked the add data button
-            check_openai_api_key_exist()
-            with st.spinner('Reading, chunking and embedding data ...'):
-
-                # create ./docs/ folder if it doesn't exist
-                if not os.path.exists('./docs/'):
-                    os.mkdir('./docs/')
-
-                # list to store all the chunks
-                all_chunks = []
-                
-                for uploaded_file in uploaded_files:
-
-                    # writing the file from RAM to the current directory on disk
-                    bytes_data = uploaded_file.read()
-                    file_name = os.path.join('./docs/', uploaded_file.name)
-                    with open(file_name, 'wb') as f:
-                        f.write(bytes_data)
-
-                    data = load_document(file_name)
-                    chunks = chunk_data(data, chunk_size=chunk_size)
-                    st.write(f'File name: {os.path.basename(file_name)}, Chunk size: {chunk_size}, Chunks: {len(chunks)}')
-                    all_chunks.extend(chunks)
-
-                tokens, embedding_cost = calculate_embedding_cost(all_chunks)
-                st.write(f'Embedding cost: ${embedding_cost:.4f}')
-
-                # creating the embeddings and returning the Chroma vector store
-                vector_store = create_embeddings(all_chunks)
-
-                # saving the vector store in the streamlit session state (to be persistent between reruns)
-                st.session_state.vs = vector_store
-                st.success('Uploaded, chunked and embedded successfully.')
-
-                # deleting files from the docs folder after they have been chunked and embedded
-                for file in os.listdir('./docs/'):
-                    os.remove(os.path.join('./docs/', file))
-
-                # deleting the docs folder
-                os.rmdir('./docs/')
-
-    if uploaded_files and 'vs' in st.session_state: #and is_api_key_valid(api_key):
-
-        # user's question text input widget
-        q = st.text_input('Ask one or more questions about the content of the uploaded data:', key='text_input')
-        if q: # if the user entered a question and hit enter
-            if 'vs' in st.session_state: # if vector store exists in the session state
-                vector_store = st.session_state.vs
-                answer = ask_and_get_answer(vector_store, q, k)
-
-                # text area widget for the LLM answer with flexible height
-                st.text_area('LLM Answer: ', value=answer, height=200)
-
-
-        # Button for new question, on click clear text input
-        if st.session_state.text_input:
-            st.button('New question for same context', on_click=clear_text_input, key='new_question_same_context')
-            st.button('New question for new context', on_click=start_over_with_new_document, key='new_question_new_context')
-
+prompt = st.chat_input("Ask a question about your documents...")
+if prompt:
+    if not st.session_state.vectorstore:
+        st.warning("Please upload or index documents first (click 'Build Index').")
+    elif not OPENAI_API_KEY:
+        st.error("Please provide an OpenAI API key in the sidebar.")
     else:
-        st.info('Please upload one or more files to continue.')
-
-    # insert divider
-    st.markdown('---')
-
-    # insert subtitle
-    st.subheader('How it works')
-    st.markdown('''
-                The application is using [OpenAI's gpt-4o-mini model](https://openai.com/index/gpt-4o-mini-advancing-cost-efficient-intelligence/) to answer questions about the content of one or more files that contain text.
-                Uploaded files are chunked into smaller pieces and each piece is embedded using the [LangChain](https://python.langchain.com/docs/get_started/introduction.html) OpenAIEmbeddings() class.
-                The embeddings are temporarily saved in a [Chroma](https://python.langchain.com/docs/modules/data_connection/vectorstores/integrations/chroma) vector store.
-                The user can then ask questions about the content of the data and the application will return an answer. You will need a valid [OpenAI API key](https://help.openai.com/en/articles/4936850-where-do-i-find-my-secret-api-key) to use this application.
-                Using the OpenAI API is not free and you will be charged for the number of tokens used. The application will show you the number of tokens used and the approximate cost of the embeddings as of September 2024.
-                ''')
-    
-    st.subheader('Gotchas')
-    st.markdown('''
-                This is an experimental proof of concept (POC) application and [the results are not guaranteed to be accurate and could be misleading or even wrong](https://becominghuman.ai/why-large-language-models-like-chatgpt-are-bullshit-artists-c4d5bb850852).
-                You can and should never blindly trust the answers given by [Large Language Models (LLMs)](https://en.wikipedia.org/wiki/Large_language_model). Always verify the answers yourself.
-                ''')
-    
-    st.subheader('Source code')
-    st.markdown('''https://github.com/tjaensch/streamlit_openai_chat_with_docs''')
-                
-            
-                
-
-
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+        with st.chat_message("assistant"):
+            with st.spinner("Thinking..."):
+                qa_chain = get_qa_chain(st.session_state.vectorstore)
+                result = qa_chain({"query": prompt})
+                answer = result["result"]
+                source_docs = result.get("source_documents", [])
+                st.markdown(answer)
+                with st.expander("Sources used"):
+                    for i, doc in enumerate(source_docs, start=1):
+                        src = doc.metadata.get("source", "unknown")
+                        st.write(f"{i}. **{src}**")
+                        st.write(doc.page_content[:400] + "...")
+        st.session_state.messages.append({"role": "assistant", "content": answer})
